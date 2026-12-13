@@ -24,6 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 CONFIG_FILE = os.environ.get("CONFIG_FILE", "/etc/sdr-station/config.env")
+CAPS_FILE = os.environ.get("SDR_CAPS_FILE", "/run/sdr-station-caps/caps.json")
+PROBE_SCRIPT = os.environ.get("SDR_PROBE_SCRIPT", "/usr/local/bin/sdr-probe.py")
 WEBUI_HOST = os.environ.get("WEBUI_HOST", "0.0.0.0")
 WEBUI_PORT = int(os.environ.get("WEBUI_PORT", "8080"))
 SERVICE_GROUP = grp.getgrgid(os.getgid()).gr_name
@@ -40,8 +42,30 @@ SWITCH_STATE = {"in_progress": False, "last_message": ""}
 CONFIG_LOCK = threading.Lock()
 
 
+def load_sdr_caps() -> dict:
+    if not os.path.isfile(CAPS_FILE):
+        return {}
+    try:
+        with open(CAPS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
 def detect_rtlsdr_devices() -> list[dict]:
-    """sysfs から接続中の RTL-SDR (0bda:2832 / 0bda:2838) を稼働中プロセスに干渉せず検出する。"""
+    """sysfs から接続中の RTL-SDR を非破壊検出し、キャッシュ済みチューナー/ゲイン一覧を統合して返す。"""
+    caps = load_sdr_caps()
+    cap_devs = caps.get("devices", []) if isinstance(caps, dict) else []
+    serial_counts: dict[str, int] = {}
+    for c in cap_devs:
+        sn = c.get("serial") or ""
+        if sn:
+            serial_counts[sn] = serial_counts.get(sn, 0) + 1
+    cap_by_unique_serial = {
+        c["serial"]: c for c in cap_devs if c.get("serial") and serial_counts.get(c["serial"]) == 1
+    }
+    cap_by_index = {c.get("index"): c for c in cap_devs}
+
     devs = []
     for p in sorted(glob.glob("/sys/bus/usb/devices/*")):
         vp = os.path.join(p, "idVendor")
@@ -60,13 +84,20 @@ def detect_rtlsdr_devices() -> list[dict]:
                     return open(fp, "r", encoding="utf-8").read().strip() if os.path.isfile(fp) else ""
                 except Exception:
                     return ""
+            idx = len(devs)
+            serial = rd("serial")
+            cap = cap_by_unique_serial.get(serial) or cap_by_index.get(idx) or {}
             devs.append({
-                "index": len(devs),
+                "index": idx,
                 "usb_path": os.path.basename(p),
                 "vid_pid": f"{vid}:{pid}",
                 "manufacturer": rd("manufacturer"),
                 "product": rd("product"),
-                "serial": rd("serial"),
+                "serial": serial,
+                "tuner": cap.get("tuner", ""),
+                "gains": cap.get("gains", []),
+                "max_gain": cap.get("max_gain"),
+                "min_gain": cap.get("min_gain"),
             })
     return devs
 
@@ -94,6 +125,7 @@ def read_config_env(include_passcode: bool = False) -> dict:
         pass
     # 後方互換デフォルト補完
     cfg.setdefault("SDR_MODE", "single")
+    cfg.setdefault("SWITCH_SCHEDULE", "15m")
     cfg.setdefault("APRS_SDR_DEVICE", cfg.get("SDR_DEVICE_INDEX", "0"))
     cfg.setdefault("DPRS_SDR_DEVICE", cfg.get("SDR_DEVICE_INDEX", "0"))
     cfg.setdefault("APRS_PPM_ERROR", cfg.get("PPM_ERROR", "0"))
@@ -175,6 +207,10 @@ def validate_and_build_config(updates: dict) -> tuple[dict | None, str | None]:
     if sdr_mode not in ("single", "dual"):
         return None, "SDR 運用モードは single または dual を選択してください"
 
+    switch_sched = get_str("SWITCH_SCHEDULE", "15m").lower()
+    if switch_sched not in ("15m", "30m", "60m", "aprs_only", "dprs_only"):
+        return None, "切替スケジュールは 15m / 30m / 60m / aprs_only / dprs_only から選択してください"
+
     dev_re = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
     aprs_dev = get_str("APRS_SDR_DEVICE", "0")
     dprs_dev = get_str("DPRS_SDR_DEVICE", "0" if sdr_mode == "single" else "1")
@@ -188,13 +224,22 @@ def validate_and_build_config(updates: dict) -> tuple[dict | None, str | None]:
         if aprs_dev == dprs_dev:
             return None, "2本同時運用では APRS と D-PRS に異なるデバイス（例: 0 と 1、または別シリアル）を指定してください"
 
-    try:
-        aprs_gain = float(get_str("APRS_GAIN", "19.7"))
-        dprs_gain = float(get_str("DPRS_GAIN", "19.7"))
-        if not (-20.0 <= aprs_gain <= 60.0 and -20.0 <= dprs_gain <= 60.0):
-            raise ValueError()
-    except ValueError:
-        return None, "ゲイン値は数値で入力してください"
+    def parse_gain(raw_val: str) -> str | None:
+        s = raw_val.strip().lower()
+        if s == "auto":
+            return "auto"
+        try:
+            g = float(s)
+            if not (-20.0 <= g <= 60.0):
+                return None
+            return f"{g:g}"
+        except ValueError:
+            return None
+
+    aprs_gain_str = parse_gain(get_str("APRS_GAIN", "19.7"))
+    dprs_gain_str = parse_gain(get_str("DPRS_GAIN", "19.7"))
+    if aprs_gain_str is None or dprs_gain_str is None:
+        return None, "ゲイン値は対応数値または auto（自動AGC）を選択してください"
 
     try:
         aprs_ppm = int(get_str("APRS_PPM_ERROR", get_str("PPM_ERROR", "0")))
@@ -227,11 +272,12 @@ def validate_and_build_config(updates: dict) -> tuple[dict | None, str | None]:
         "APRS_BAUD": aprs_baud,
         "DPRS_FREQ": dprs_freq,
         "SDR_MODE": sdr_mode,
+        "SWITCH_SCHEDULE": switch_sched,
         "APRS_SDR_DEVICE": aprs_dev,
         "DPRS_SDR_DEVICE": dprs_dev,
         "SDR_DEVICE_INDEX": aprs_dev if aprs_dev.isdigit() else "0",
-        "APRS_GAIN": f"{aprs_gain:g}",
-        "DPRS_GAIN": f"{dprs_gain:g}",
+        "APRS_GAIN": aprs_gain_str,
+        "DPRS_GAIN": dprs_gain_str,
         "APRS_PPM_ERROR": str(aprs_ppm),
         "DPRS_PPM_ERROR": str(dprs_ppm),
         "PPM_ERROR": str(aprs_ppm),
@@ -270,6 +316,7 @@ DPRS_FREQ={cfg['DPRS_FREQ']}
 
 # === RTL-SDR 構成・パラメータ ===
 SDR_MODE={cfg['SDR_MODE']}
+SWITCH_SCHEDULE={cfg['SWITCH_SCHEDULE']}
 APRS_SDR_DEVICE={cfg['APRS_SDR_DEVICE']}
 DPRS_SDR_DEVICE={cfg['DPRS_SDR_DEVICE']}
 SDR_DEVICE_INDEX={cfg['SDR_DEVICE_INDEX']}
@@ -584,19 +631,25 @@ def get_ip_addresses() -> list[str]:
     return [ip for ip in out.split() if ip and not ip.startswith("fe80:")]
 
 
-def get_next_timer_info() -> dict:
-    raw = run_cmd(["systemctl", "show", "sdr-switch.timer", "-p", "NextElapseUSecRealtime", "--value"])
+def get_next_timer_info(sdr_mode: str = "single", switch_schedule: str = "15m") -> dict:
+    if sdr_mode == "dual":
+        return {"next_str": "常時同時運用（切替なし）", "left_sec": None, "fixed": True}
+    if switch_schedule == "aprs_only":
+        return {"next_str": "APRS 固定（切替なし）", "left_sec": None, "fixed": True}
+    if switch_schedule == "dprs_only":
+        return {"next_str": "D-PRS 固定（切替なし）", "left_sec": None, "fixed": True}
+
+    step_min = {"15m": 15, "30m": 30, "60m": 60}.get(switch_schedule, 15)
     now = datetime.datetime.now()
-    next_str = raw or "-"
-    left_sec = None
-    m = re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", raw)
-    if m:
-        try:
-            dt = datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
-            left_sec = max(0, int((dt - now).total_seconds()))
-        except Exception:
-            pass
-    return {"next_str": next_str, "left_sec": left_sec}
+    base = now.replace(minute=0, second=0, microsecond=0)
+    next_slot_min = ((now.minute // step_min) + 1) * step_min
+    next_dt = base + datetime.timedelta(minutes=next_slot_min)
+    left_sec = max(0, int((next_dt - now).total_seconds()))
+    return {
+        "next_str": next_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "left_sec": left_sec,
+        "fixed": False,
+    }
 
 
 def collect_status() -> dict:
@@ -636,7 +689,7 @@ def collect_status() -> dict:
             "timer": timer_state,
             "boot": boot_state,
         },
-        "timer": get_next_timer_info(),
+        "timer": get_next_timer_info(cfg.get("SDR_MODE", "single"), cfg.get("SWITCH_SCHEDULE", "15m")),
         "switch_state": dict(SWITCH_STATE),
         "config": cfg,
     }
@@ -942,7 +995,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="card" style="margin-bottom: 14px;">
     <h2>
       <span>🔌 接続中の RTL-SDR デバイス</span>
-      <span id="sdr-hint-badge" class="hint"></span>
+      <span style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <span id="sdr-hint-badge" class="hint"></span>
+        <button type="button" class="xs" id="btn-probe-sdr" onclick="rescanSdr()">🔍 空きSDR再スキャン</button>
+      </span>
     </h2>
     <div id="sdr-dev-list" class="dev-list">
       <div class="hint">検出中...</div>
@@ -963,38 +1019,51 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="card" style="margin-bottom: 14px;">
     <h2>
-      <span>⚙️ 局設定・SDR割り当て・現在地の変更</span>
+      <span>⚙️ 局設定・SDR割り当て・現在の設定</span>
       <button class="xs" onclick="loadConfigIntoForm(true)">現在値を再読込</button>
     </h2>
     <form id="cfg-form" onsubmit="saveConfig(event)">
       <div class="form-grid">
-        <div class="section-sep" style="border-top:none; padding-top:0; margin-top:0;">1. RTL-SDR 本数・デバイス割り当て</div>
+        <div class="section-sep" style="border-top:none; padding-top:0; margin-top:0;">1. RTL-SDR 本数・切替モード・デバイス割り当て</div>
         <div class="field">
           <label for="f-sdr-mode">SDR 運用モード</label>
           <select id="f-sdr-mode" onchange="onSdrModeChange()">
-            <option value="single">1本・15分自動切替 (single)</option>
+            <option value="single">1本運用 (single)</option>
             <option value="dual">2本・APRS &amp; D-PRS 同時運用 (dual)</option>
           </select>
           <span class="hint" id="sdr-mode-hint">2本接続すると同時常時運用を選べます</span>
         </div>
         <div class="field">
+          <label for="f-switch-sched">自動切替 / 固定モード（1本運用時）</label>
+          <select id="f-switch-sched">
+            <option value="15m">15分ごとに自動切替（APRS ↔ D-PRS）</option>
+            <option value="30m">30分ごとに自動切替（APRS ↔ D-PRS）</option>
+            <option value="60m">60分ごとに自動切替（偶数時 APRS / 奇数時 D-PRS）</option>
+            <option value="aprs_only">APRS に固定（切替なし）</option>
+            <option value="dprs_only">D-PRS に固定（切替なし）</option>
+          </select>
+          <span class="hint" id="f-switch-sched-hint">2本同時運用 (dual) 時は常時両方稼働します</span>
+        </div>
+        <div class="field">
           <label for="f-aprs-dev">APRS 担当デバイス (Index / Serial)</label>
-          <input id="f-aprs-dev" required placeholder="0">
+          <input id="f-aprs-dev" required placeholder="0" oninput="refreshFormGainSelects(false)">
           <span class="hint">例: 0 または シリアル番号</span>
         </div>
         <div class="field">
           <label for="f-dprs-dev">D-PRS 担当デバイス (Index / Serial)</label>
-          <input id="f-dprs-dev" required placeholder="0 (2本時は 1)">
+          <input id="f-dprs-dev" required placeholder="0 (2本時は 1)" oninput="refreshFormGainSelects(false)">
           <span class="hint">dual時は APRS と別デバイスを指定</span>
         </div>
 
         <div class="field">
-          <label for="f-aprs-gain">APRS SDR ゲイン (dB)</label>
-          <input id="f-aprs-gain" type="number" step="0.1" required>
+          <label for="f-aprs-gain">APRS SDR ゲイン</label>
+          <select id="f-aprs-gain" required></select>
+          <span class="hint" id="f-aprs-gain-hint">接続SDRの対応ゲイン一覧から選択</span>
         </div>
         <div class="field">
-          <label for="f-dprs-gain">D-PRS SDR ゲイン (dB)</label>
-          <input id="f-dprs-gain" type="number" step="0.1" required>
+          <label for="f-dprs-gain">D-PRS SDR ゲイン</label>
+          <select id="f-dprs-gain" required></select>
+          <span class="hint" id="f-dprs-gain-hint">接続SDRの対応ゲイン一覧から選択</span>
         </div>
         <div class="field">
           <label for="f-aprs-ppm">APRS PPM 補正</label>
@@ -1201,26 +1270,38 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="field">
           <label for="w-sdr-mode">RTL-SDR 運用モード</label>
           <select id="w-sdr-mode" onchange="onWizModeChange()">
-            <option value="single">1本・15分自動切替 (single)</option>
+            <option value="single">1本運用 (single)</option>
             <option value="dual">2本・同時常時運用 (dual)</option>
           </select>
           <span class="hint" id="w-sdr-detected">検出中...</span>
         </div>
         <div class="field">
+          <label for="w-switch-sched">自動切替 / 固定モード</label>
+          <select id="w-switch-sched">
+            <option value="15m">15分ごとに自動切替</option>
+            <option value="30m">30分ごとに自動切替</option>
+            <option value="60m">60分ごとに自動切替</option>
+            <option value="aprs_only">APRS に固定</option>
+            <option value="dprs_only">D-PRS に固定</option>
+          </select>
+        </div>
+        <div class="field">
           <label for="w-aprs-dev">APRS 担当デバイス</label>
-          <input id="w-aprs-dev" placeholder="0">
+          <input id="w-aprs-dev" placeholder="0" oninput="refreshWizGainSelects(true)">
         </div>
         <div class="field">
           <label for="w-dprs-dev">D-PRS 担当デバイス</label>
-          <input id="w-dprs-dev" placeholder="0">
+          <input id="w-dprs-dev" placeholder="0" oninput="refreshWizGainSelects(true)">
         </div>
         <div class="field">
-          <label for="w-aprs-gain">APRS ゲイン (dB)</label>
-          <input id="w-aprs-gain" type="number" step="0.1" placeholder="19.7">
+          <label for="w-aprs-gain">APRS ゲイン</label>
+          <select id="w-aprs-gain"></select>
+          <span class="hint" id="w-aprs-gain-hint">初期値: チューナー最大値</span>
         </div>
         <div class="field">
-          <label for="w-dprs-gain">D-PRS ゲイン (dB)</label>
-          <input id="w-dprs-gain" type="number" step="0.1" placeholder="19.7">
+          <label for="w-dprs-gain">D-PRS ゲイン</label>
+          <select id="w-dprs-gain"></select>
+          <span class="hint" id="w-dprs-gain-hint">初期値: チューナー最大値</span>
         </div>
       </div>
     </div>
@@ -1262,6 +1343,128 @@ let wizardStep = 1;
 let wizardAutoOpened = false;
 let needsSetupFlag = false;
 
+const SCHED_LABELS = {
+  '15m': '15分自動切替',
+  '30m': '30分自動切替',
+  '60m': '60分自動切替',
+  'aprs_only': 'APRS 固定',
+  'dprs_only': 'D-PRS 固定',
+};
+
+function fmtGain(v) {
+  if (!v) return '-';
+  return String(v).toLowerCase() === 'auto' ? '自動 (AGC)' : `${v} dB`;
+}
+
+function findDeviceBySelector(sel) {
+  const s = String(sel ?? '').trim();
+  if (!latestDevices.length) return null;
+  if (/^\d+$/.test(s)) {
+    const idx = parseInt(s, 10);
+    const byIdx = latestDevices.find(d => d.index === idx);
+    if (byIdx) return byIdx;
+  }
+  const bySerial = latestDevices.find(d => d.serial && (d.serial === s || d.serial.endsWith(s)));
+  return bySerial || latestDevices[0];
+}
+
+function populateGainSelect(selectEl, devSelector, desiredGain, hintEl, preferMaxIfMismatch = false) {
+  const dev = findDeviceBySelector(devSelector);
+  const gains = (dev && Array.isArray(dev.gains) && dev.gains.length > 0) ? dev.gains : [];
+  const desired = String(desiredGain ?? '').trim();
+  const desiredLower = desired.toLowerCase();
+  const options = [];
+
+  if (gains.length > 0) {
+    // 降順（最大値 → 最小値）で並べ、末尾に 自動 (AGC) を追加
+    const desc = [...gains].sort((a, b) => b - a);
+    const maxVal = desc[0];
+    desc.forEach((g, i) => {
+      const valStr = String(g);
+      const label = (i === 0) ? `${g.toFixed(1)} dB（最大・推奨）` : `${g.toFixed(1)} dB`;
+      options.push({ value: valStr, label });
+    });
+    options.push({ value: 'auto', label: '自動 (AGC)' });
+
+    let selected = String(maxVal);
+    if (desiredLower === 'auto') {
+      selected = 'auto';
+    } else if (desired !== '' && !isNaN(parseFloat(desired))) {
+      const num = parseFloat(desired);
+      const exact = desc.find(g => Math.abs(g - num) < 0.05);
+      if (exact !== undefined) {
+        selected = String(exact);
+      } else if (!preferMaxIfMismatch) {
+        options.unshift({ value: desired, label: `${desired} dB（現在設定値・要見直し）` });
+        selected = desired;
+      }
+    }
+
+    selectEl.innerHTML = options.map(o => `<option value="${escHtml(o.value)}">${escHtml(o.label)}</option>`).join('');
+    selectEl.value = selected;
+    if (hintEl) {
+      hintEl.textContent = `${dev.tuner || 'RTL-SDR'}: ${dev.min_gain}〜${dev.max_gain} dB（${gains.length}段階）`;
+    }
+  } else {
+    // キャッシュ未取得時のフォールバック（現在値 + 汎用候補 + 自動AGC）
+    const fallbackVals = ['49.6', '44.5', '42.1', '40.2', '36.4', '29.7', '19.7', '18.6', '17.9', '7.1'];
+    if (desired && desiredLower !== 'auto' && !fallbackVals.includes(desired)) {
+      fallbackVals.unshift(desired);
+    }
+    const opts = fallbackVals.map(v => ({ value: v, label: `${v} dB` }));
+    opts.push({ value: 'auto', label: '自動 (AGC)' });
+    selectEl.innerHTML = opts.map(o => `<option value="${escHtml(o.value)}">${escHtml(o.label)}</option>`).join('');
+    selectEl.value = (desiredLower === 'auto') ? 'auto' : (desired || '19.7');
+    if (hintEl) {
+      hintEl.textContent = '※ 次回切替・再起動・再スキャンで接続SDR固有のゲイン一覧が自動反映されます';
+    }
+  }
+}
+
+function refreshFormGainSelects(preferMaxIfMismatch = false) {
+  const aprsSel = document.getElementById('f-aprs-gain');
+  const dprsSel = document.getElementById('f-dprs-gain');
+  const curAprs = aprsSel.value || (latestConfig.APRS_GAIN || '');
+  const curDprs = dprsSel.value || (latestConfig.DPRS_GAIN || '');
+  populateGainSelect(aprsSel, document.getElementById('f-aprs-dev').value, curAprs, document.getElementById('f-aprs-gain-hint'), preferMaxIfMismatch);
+  populateGainSelect(dprsSel, document.getElementById('f-dprs-dev').value, curDprs, document.getElementById('f-dprs-gain-hint'), preferMaxIfMismatch);
+}
+
+function refreshWizGainSelects(preferMaxIfMismatch = false) {
+  const aprsSel = document.getElementById('w-aprs-gain');
+  const dprsSel = document.getElementById('w-dprs-gain');
+  const curAprs = aprsSel.value || '';
+  const curDprs = dprsSel.value || '';
+  populateGainSelect(aprsSel, document.getElementById('w-aprs-dev').value, curAprs, document.getElementById('w-aprs-gain-hint'), preferMaxIfMismatch);
+  populateGainSelect(dprsSel, document.getElementById('w-dprs-dev').value, curDprs, document.getElementById('w-dprs-gain-hint'), preferMaxIfMismatch);
+}
+
+async function rescanSdr() {
+  const btn = document.getElementById('btn-probe-sdr');
+  btn.disabled = true;
+  showNotice('空いている RTL-SDR デバイスのチューナー・対応ゲインを再スキャンしています...');
+  try {
+    const r = await fetch('/api/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'SDR-WebUI' },
+      body: JSON.stringify({}),
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      latestDevices = d.sdr_devices || [];
+      renderSdrDevices(latestDevices);
+      refreshFormGainSelects(false);
+      showNotice(d.message || '再スキャンが完了しました', 'ok');
+    } else {
+      showNotice(d.error || '再スキャンに失敗しました', 'err');
+    }
+  } catch (e) {
+    showNotice('再スキャンリクエストに失敗しました', 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function openWizard(isAuto = false) {
   const c = latestConfig || {};
   wizardStep = 1;
@@ -1284,10 +1487,25 @@ function openWizard(isAuto = false) {
   document.getElementById('w-dprs-freq').value = c.DPRS_FREQ || '438.01M';
   const defMode = (latestDevices.length >= 2 && c.SDR_MODE === 'dual') ? 'dual' : 'single';
   document.getElementById('w-sdr-mode').value = defMode;
+  document.getElementById('w-switch-sched').value = c.SWITCH_SCHEDULE || '15m';
+  document.getElementById('w-switch-sched').disabled = (defMode === 'dual');
   document.getElementById('w-aprs-dev').value = c.APRS_SDR_DEVICE || '0';
   document.getElementById('w-dprs-dev').value = c.DPRS_SDR_DEVICE || (defMode === 'dual' ? '1' : '0');
-  document.getElementById('w-aprs-gain').value = c.APRS_GAIN || '19.7';
-  document.getElementById('w-dprs-gain').value = c.DPRS_GAIN || '19.7';
+  // 初回未設定時はチューナー最大値を初期選択、設定済み時は現在値を維持
+  populateGainSelect(
+    document.getElementById('w-aprs-gain'),
+    document.getElementById('w-aprs-dev').value,
+    needsSetupFlag ? '' : (c.APRS_GAIN || ''),
+    document.getElementById('w-aprs-gain-hint'),
+    true
+  );
+  populateGainSelect(
+    document.getElementById('w-dprs-gain'),
+    document.getElementById('w-dprs-dev').value,
+    needsSetupFlag ? '' : (c.DPRS_GAIN || ''),
+    document.getElementById('w-dprs-gain-hint'),
+    true
+  );
   document.getElementById('w-sdr-detected').textContent = `現在検出中の RTL-SDR: ${latestDevices.length}本`;
   document.getElementById('wiz-title').textContent = isAuto ? '🚀 初回セットアップウィザード' : '🪄 対話型セットアップウィザード';
   showWizErr('');
@@ -1337,9 +1555,11 @@ function applyWizAprsPreset(freq, baud) {
 
 function onWizModeChange() {
   const m = document.getElementById('w-sdr-mode').value;
+  document.getElementById('w-switch-sched').disabled = (m === 'dual');
   if (m === 'dual' && document.getElementById('w-aprs-dev').value === document.getElementById('w-dprs-dev').value) {
     document.getElementById('w-dprs-dev').value = (document.getElementById('w-aprs-dev').value === '0') ? '1' : '0';
   }
+  refreshWizGainSelects(true);
 }
 
 function renderWizardStep() {
@@ -1361,10 +1581,12 @@ function renderWizardStep() {
     document.getElementById('wc-passcode').textContent = pass ? '新しいキーを設定（非表示）' : '現在のキーを維持';
     document.getElementById('wc-server').textContent = `${document.getElementById('w-server').value.trim()}:${document.getElementById('w-port').value.trim()}`;
     document.getElementById('wc-loc').textContent = `${lat}, ${lon} (${toAprsLat(lat)} / ${toAprsLon(lon)})`;
-    document.getElementById('wc-aprs-rf').textContent = `${document.getElementById('w-aprs-freq').value.trim()} / ${document.getElementById('w-aprs-baud').value}bps / Gain ${document.getElementById('w-aprs-gain').value}dB`;
-    document.getElementById('wc-dprs-rf').textContent = `${document.getElementById('w-dprs-freq').value.trim()} / Gain ${document.getElementById('w-dprs-gain').value}dB`;
+    document.getElementById('wc-aprs-rf').textContent = `${document.getElementById('w-aprs-freq').value.trim()} / ${document.getElementById('w-aprs-baud').value}bps / Gain ${fmtGain(document.getElementById('w-aprs-gain').value)}`;
+    document.getElementById('wc-dprs-rf').textContent = `${document.getElementById('w-dprs-freq').value.trim()} / Gain ${fmtGain(document.getElementById('w-dprs-gain').value)}`;
     const sm = document.getElementById('w-sdr-mode').value;
-    document.getElementById('wc-sdr').textContent = `${sm} (APRS: dev ${document.getElementById('w-aprs-dev').value.trim()} / D-PRS: dev ${document.getElementById('w-dprs-dev').value.trim()})`;
+    const sc = document.getElementById('w-switch-sched').value;
+    const smText = (sm === 'dual') ? '2本同時運用 (dual)' : `1本・${SCHED_LABELS[sc] || sc}`;
+    document.getElementById('wc-sdr').textContent = `${smText} (APRS: dev ${document.getElementById('w-aprs-dev').value.trim()} / D-PRS: dev ${document.getElementById('w-dprs-dev').value.trim()})`;
   }
 }
 
@@ -1428,6 +1650,7 @@ async function wizSubmit() {
     APRS_BAUD: ab,
     DPRS_FREQ: df,
     SDR_MODE: document.getElementById('w-sdr-mode').value,
+    SWITCH_SCHEDULE: document.getElementById('w-switch-sched').value,
     APRS_SDR_DEVICE: document.getElementById('w-aprs-dev').value.trim(),
     DPRS_SDR_DEVICE: document.getElementById('w-dprs-dev').value.trim(),
     APRS_GAIN: document.getElementById('w-aprs-gain').value.trim(),
@@ -1584,6 +1807,7 @@ function parseGoogleMapsInput() {
 
 function onSdrModeChange() {
   const mode = document.getElementById('f-sdr-mode').value;
+  document.getElementById('f-switch-sched').disabled = (mode === 'dual');
   const aprsDev = document.getElementById('f-aprs-dev');
   const dprsDev = document.getElementById('f-dprs-dev');
   if (mode === 'dual' && aprsDev.value === dprsDev.value) {
@@ -1592,12 +1816,14 @@ function onSdrModeChange() {
     aprsDev.value = '0';
     dprsDev.value = '0';
   }
+  refreshFormGainSelects(true);
 }
 
 function assignDevice(role, value) {
   const id = role === 'aprs' ? 'f-aprs-dev' : 'f-dprs-dev';
   document.getElementById(id).value = value;
-  showNotice(`${role.toUpperCase()} 担当デバイス入力欄に「${value}」をセットしました（「設定を保存して即時反映」で適用されます）`, 'ok');
+  refreshFormGainSelects(true);
+  showNotice(`${role.toUpperCase()} 担当デバイス入力欄に「${value}」をセットし、対応ゲイン一覧を更新しました（「設定を保存して即時反映」で適用されます）`, 'ok');
 }
 
 function renderSdrDevices(devs) {
@@ -1632,15 +1858,18 @@ function renderSdrDevices(devs) {
     const dupSerial = d.serial && serialCounts[d.serial] > 1;
     const preferVal = (d.serial && !dupSerial) ? d.serial : String(d.index);
     const snLabel = d.serial ? `SN: ${d.serial}${dupSerial ? ' (重複あり→Index指定推奨)' : ''}` : 'SN: なし';
+    const tunerInfo = d.tuner
+      ? ` / ${escHtml(d.tuner)} (${d.min_gain}〜${d.max_gain} dB)`
+      : ' / チューナー未取得（切替・再起動時に自動取得）';
     return `
       <div class="dev-item">
         <div>
-          <strong>#${d.index}</strong> ${d.manufacturer || 'Generic'} ${d.product || 'RTL2832U'}
-          <div class="dev-meta">USB ${d.usb_path} / ${d.vid_pid} / ${snLabel}</div>
+          <strong>#${d.index}</strong> ${escHtml(d.manufacturer || 'Generic')} ${escHtml(d.product || 'RTL2832U')}
+          <div class="dev-meta">USB ${escHtml(d.usb_path)} / ${escHtml(d.vid_pid)} / ${escHtml(snLabel)}${tunerInfo}</div>
         </div>
         <div class="btn-row" style="margin-top:0;">
-          <button type="button" class="xs primary-aprs" onclick="assignDevice('aprs', '${preferVal}')">APRSに割当 (${preferVal})</button>
-          <button type="button" class="xs primary-dprs" onclick="assignDevice('dprs', '${preferVal}')">D-PRSに割当 (${preferVal})</button>
+          <button type="button" class="xs primary-aprs" onclick="assignDevice('aprs', '${escHtml(preferVal)}')">APRSに割当 (${escHtml(preferVal)})</button>
+          <button type="button" class="xs primary-dprs" onclick="assignDevice('dprs', '${escHtml(preferVal)}')">D-PRSに割当 (${escHtml(preferVal)})</button>
         </div>
       </div>
     `;
@@ -1652,10 +1881,24 @@ function loadConfigIntoForm(force = false) {
   const c = latestConfig || {};
   if (!c.APRS_CALLSIGN) return;
   document.getElementById('f-sdr-mode').value = c.SDR_MODE || 'single';
+  document.getElementById('f-switch-sched').value = c.SWITCH_SCHEDULE || '15m';
+  document.getElementById('f-switch-sched').disabled = ((c.SDR_MODE || 'single') === 'dual');
   document.getElementById('f-aprs-dev').value = c.APRS_SDR_DEVICE || '0';
   document.getElementById('f-dprs-dev').value = c.DPRS_SDR_DEVICE || '0';
-  document.getElementById('f-aprs-gain').value = c.APRS_GAIN || '19.7';
-  document.getElementById('f-dprs-gain').value = c.DPRS_GAIN || '19.7';
+  populateGainSelect(
+    document.getElementById('f-aprs-gain'),
+    document.getElementById('f-aprs-dev').value,
+    c.APRS_GAIN || '',
+    document.getElementById('f-aprs-gain-hint'),
+    false
+  );
+  populateGainSelect(
+    document.getElementById('f-dprs-gain'),
+    document.getElementById('f-dprs-dev').value,
+    c.DPRS_GAIN || '',
+    document.getElementById('f-dprs-gain-hint'),
+    false
+  );
   document.getElementById('f-aprs-ppm').value = c.APRS_PPM_ERROR || c.PPM_ERROR || '0';
   document.getElementById('f-dprs-ppm').value = c.DPRS_PPM_ERROR || c.PPM_ERROR || '0';
 
@@ -1685,6 +1928,7 @@ async function saveConfig(ev) {
   btn.disabled = true;
   const payload = {
     SDR_MODE: document.getElementById('f-sdr-mode').value,
+    SWITCH_SCHEDULE: document.getElementById('f-switch-sched').value,
     APRS_SDR_DEVICE: document.getElementById('f-aprs-dev').value.trim(),
     DPRS_SDR_DEVICE: document.getElementById('f-dprs-dev').value.trim(),
     APRS_GAIN: document.getElementById('f-aprs-gain').value.trim(),
@@ -1752,8 +1996,11 @@ async function fetchStatus() {
     const heroSub = document.getElementById('hero-sub');
     const cfg = latestConfig;
     const isDualCfg = cfg.SDR_MODE === 'dual';
+    const sched = cfg.SWITCH_SCHEDULE || '15m';
 
-    document.getElementById('cfg-sdrmode').textContent = isDualCfg ? '2本同時運用 (dual)' : '1本・15分自動切替 (single)';
+    document.getElementById('cfg-sdrmode').textContent = isDualCfg
+      ? '2本同時運用 (dual)'
+      : `1本・${SCHED_LABELS[sched] || sched}`;
 
     const btnAprs = document.getElementById('btn-aprs');
     const btnDprs = document.getElementById('btn-dprs');
@@ -1780,14 +2027,14 @@ async function fetchStatus() {
       modePill.className = 'pill aprs';
       heroMode.textContent = `APRS iGate (${cfg.APRS_CALLSIGN || ''})`;
       heroMode.style.color = 'var(--aprs)';
-      heroSub.textContent = `dev:${cfg.APRS_SDR_DEVICE || '0'} / ${cfg.APRS_FREQ || ''} / ${cfg.APRS_BAUD || ''}bps / Gain ${cfg.APRS_GAIN || ''}dB`;
+      heroSub.textContent = `dev:${cfg.APRS_SDR_DEVICE || '0'} / ${cfg.APRS_FREQ || ''} / ${cfg.APRS_BAUD || ''}bps / Gain ${fmtGain(cfg.APRS_GAIN)}`;
       if (!logUnitInitialized) { selectLog('aprs', false); logUnitInitialized = true; }
     } else if (d.active_mode === 'dprs') {
       modePill.innerHTML = '<span class="dot"></span>D-PRS 稼働中';
       modePill.className = 'pill dprs';
       heroMode.textContent = `D-PRS iGate (${cfg.DPRS_CALLSIGN || ''})`;
       heroMode.style.color = 'var(--dprs)';
-      heroSub.textContent = `dev:${cfg.DPRS_SDR_DEVICE || '0'} / ${cfg.DPRS_FREQ || ''} DV-Simplex / Gain ${cfg.DPRS_GAIN || ''}dB`;
+      heroSub.textContent = `dev:${cfg.DPRS_SDR_DEVICE || '0'} / ${cfg.DPRS_FREQ || ''} DV-Simplex / Gain ${fmtGain(cfg.DPRS_GAIN)}`;
       if (!logUnitInitialized) { selectLog('dprs', false); logUnitInitialized = true; }
     } else {
       modePill.innerHTML = '<span class="dot"></span>待機中';
@@ -1799,9 +2046,9 @@ async function fetchStatus() {
 
     document.getElementById('svc-aprs').textContent = d.services.aprs;
     document.getElementById('svc-dprs').textContent = d.services.dprs;
-    document.getElementById('next-switch').textContent = isDualCfg
-      ? '常時同時運用（切替なし）'
-      : (d.timer.left_sec !== null ? `${fmtLeft(d.timer.left_sec)} (${d.timer.next_str.slice(-12, -4)})` : d.timer.next_str);
+    document.getElementById('next-switch').textContent = (d.timer && d.timer.left_sec !== null && d.timer.left_sec !== undefined)
+      ? `${fmtLeft(d.timer.left_sec)} (${String(d.timer.next_str).slice(-8)})`
+      : (d.timer ? d.timer.next_str : '--');
 
     document.getElementById('sys-host').textContent = `${d.hostname} (${(d.ips || [])[0] || '-'})`;
     document.getElementById('sys-uptime').textContent = d.uptime;
@@ -1996,6 +2243,29 @@ class WebUIHandler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
         body = self._read_json_body()
+
+        if parsed.path == "/api/probe":
+            if not os.path.isfile(PROBE_SCRIPT):
+                self._send_json({"ok": False, "error": "sdr-probe.py が見つかりません"}, status=HTTPStatus.NOT_FOUND)
+                return
+            try:
+                res = subprocess.run(
+                    ["/usr/bin/python3", PROBE_SCRIPT, "--output", CAPS_FILE],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                devs = detect_rtlsdr_devices()
+                probed_cnt = sum(1 for d in devs if d.get("gains"))
+                msg = f"再スキャン完了（検出 {len(devs)} 本 / ゲイン一覧取得済み {probed_cnt} 本。稼働中デバイスは次回切替または再起動時に自動取得されます）"
+                if res.returncode != 0:
+                    err_txt = (res.stderr or res.stdout or "").strip()
+                    self._send_json({"ok": False, "error": f"プローブ失敗: {err_txt}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self._send_json({"ok": True, "message": msg, "sdr_devices": devs})
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"プローブ例外: {e}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
 
         if parsed.path == "/api/config":
             merged, err = validate_and_build_config(body)

@@ -27,6 +27,12 @@ echo "[dprs-igate] Starting: call=${DPRS_CALLSIGN} dev=${DPRS_SDR_DEVICE} freq=$
 
 # D-STAR (4.8kbps GMSK) を rtl_fm 48kHz 出力 -> dsd-fme (-fd -Z) -> dprs-uploader.py へパイプ
 # -Z で生 Slow Data バイト列 (SD: [XX]...) を出力させ、複数スーパーフレームにまたがる GPS-A / NMEA を完全再構成する
-rtl_fm -d "$DPRS_SDR_DEVICE" -M fm -f "$DPRS_FREQ" -s 48000 -g "$DPRS_GAIN" -p "$DPRS_PPM_ERROR" -l 0 -E dc - \
+# DPRS_GAIN=auto の場合は -g を省略して AGC (自動ゲイン) で動作させる
+RTL_GAIN_ARGS=()
+if [[ "${DPRS_GAIN,,}" != "auto" ]]; then
+  RTL_GAIN_ARGS=(-g "$DPRS_GAIN")
+fi
+
+rtl_fm -d "$DPRS_SDR_DEVICE" -M fm -f "$DPRS_FREQ" -s 48000 "${RTL_GAIN_ARGS[@]}" -p "$DPRS_PPM_ERROR" -l 0 -E dc - \
   | dsd-fme -fd -i - -s 48000 -o null -Z 2>&1 \
   | python3 -u /usr/local/bin/dprs-uploader.py

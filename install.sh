@@ -84,12 +84,18 @@ PY
   read -r -p "D-PRS 周波数 [438.01M]: " dprs_freq
   dprs_freq="${dprs_freq:-438.01M}"
 
-  read -r -p "RTL-SDR 運用モード (single=1本15分切替 / dual=2本同時) [single]: " sdr_mode
+  read -r -p "RTL-SDR 運用モード (single=1本 / dual=2本同時) [single]: " sdr_mode
   sdr_mode="${sdr_mode:-single}"
+  local switch_sched="15m"
   if [[ "$sdr_mode" == "dual" ]]; then
     aprs_dev="0"; dprs_dev="1"
   else
     sdr_mode="single"; aprs_dev="0"; dprs_dev="0"
+    read -r -p "切替モード (15m / 30m / 60m / aprs_only / dprs_only) [15m]: " switch_sched
+    case "${switch_sched:-15m}" in
+      15m|30m|60m|aprs_only|dprs_only) switch_sched="${switch_sched:-15m}" ;;
+      *) switch_sched="15m" ;;
+    esac
   fi
 
   local tmp_cfg
@@ -112,6 +118,7 @@ APRS_BAUD=${aprs_baud}
 DPRS_FREQ=${dprs_freq}
 
 SDR_MODE=${sdr_mode}
+SWITCH_SCHEDULE=${switch_sched}
 APRS_SDR_DEVICE=${aprs_dev}
 DPRS_SDR_DEVICE=${dprs_dev}
 SDR_DEVICE_INDEX=0
@@ -172,8 +179,16 @@ fi
 sudo install -m 755 "${BASE_DIR}/scripts/run-aprs-igate.sh" /usr/local/bin/run-aprs-igate.sh
 sudo install -m 755 "${BASE_DIR}/scripts/run-dprs-igate.sh" /usr/local/bin/run-dprs-igate.sh
 sudo install -m 755 "${BASE_DIR}/scripts/dprs-uploader.py" /usr/local/bin/dprs-uploader.py
+sudo install -m 755 "${BASE_DIR}/scripts/sdr-probe.py" /usr/local/bin/sdr-probe.py
 sudo install -m 755 "${BASE_DIR}/scripts/sdr-switch.sh" /usr/local/bin/sdr-switch.sh
 sudo install -m 755 "${BASE_DIR}/scripts/sdr-webui.py" /usr/local/bin/sdr-webui.py
+
+# 3.2. tmpfiles.d for SDR tuner/gain cache (/run/sdr-station-caps)
+TMP_TMPFILES="$(mktemp)"
+sed "s|@SDR_USER@|${TARGET_USER}|g; s|@SDR_GROUP@|${TARGET_GROUP}|g" "${BASE_DIR}/config/tmpfiles-sdr-station.conf" > "$TMP_TMPFILES"
+sudo install -m 644 -o root -g root "$TMP_TMPFILES" /etc/tmpfiles.d/sdr-station.conf
+rm -f "$TMP_TMPFILES"
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/sdr-station.conf || true
 
 # 3.5. sudoers for WebUI (expand @SDR_USER@ / @SDR_GROUP@ without modifying repo files)
 TMP_SUDOERS="$(mktemp)"

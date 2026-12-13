@@ -75,5 +75,11 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # 9600bps FSK に対応するため 48kHz サンプルレート・ディエンファシスなしで復調
-rtl_fm -d "$APRS_SDR_DEVICE" -M fm -f "$APRS_FREQ" -s 48000 -g "$APRS_GAIN" -p "$APRS_PPM_ERROR" -l 0 - \
+# APRS_GAIN=auto の場合は -g を省略して AGC (自動ゲイン) で動作させる
+RTL_GAIN_ARGS=()
+if [[ "${APRS_GAIN,,}" != "auto" ]]; then
+  RTL_GAIN_ARGS=(-g "$APRS_GAIN")
+fi
+
+rtl_fm -d "$APRS_SDR_DEVICE" -M fm -f "$APRS_FREQ" -s 48000 "${RTL_GAIN_ARGS[@]}" -p "$APRS_PPM_ERROR" -l 0 - \
   | direwolf -c "$DW_CONF" -r 48000 -t 0 -

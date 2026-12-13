@@ -4,8 +4,8 @@ Raspberry Pi（Pi 3 / Pi 4 / Pi 5 / Pi Zero 2 W・64-bit Raspberry Pi OS Lite）
 
 ## 主な機能
 
-- **1本・15分間隔自動切替（`single` モード）**:
-  - 毎時 00分・30分 → APRS、15分・45分 → D-PRS を `systemd timer` で自動切替（USB 解放待ち 3 秒＋`Conflicts=` 排他制御）。
+- **1本運用（`single` モード：自動切替 15/30/60分 または固定運用）**:
+  - WebUI から **15分・30分・60分間隔の自動切替**、または **APRS 固定 / D-PRS 固定** を選択可能（切替時は USB 解放待ち 3 秒＋`Conflicts=` 排他制御）。
 - **2本・同時常時運用（`dual` モード）**:
   - RTL-SDR を2本接続すると、WebUI から `dual` モードへ切り替えて APRS・D-PRS を同時に常時受信可能。
 - **起動時の NTP 時刻同期待機**:
@@ -13,7 +13,7 @@ Raspberry Pi（Pi 3 / Pi 4 / Pi 5 / Pi Zero 2 W・64-bit Raspberry Pi OS Lite）
 - **超軽量 WebUI（Python 3 標準ライブラリのみ・追加依存なし）**:
   - **初回セットアップウィザード**: ブラウザ上からステップ形式でコールサイン・APRS-IS パスコード・現在地・周波数・SDR 構成を対話設定可能。
   - **統合受信局リスト**: APRS / D-PRS / D-STAR の受信局を最新順で混在表示（自局からの距離・方位を自動計算、`aprs.fi` へ直接リンク）。
-  - **運用操作**: 接続中 RTL-SDR 一覧、リアルタイムログ、手動切替、安全な再起動 / シャットダウン。
+  - **運用操作**: 接続中 RTL-SDR 一覧（チューナー自動判別・対応ゲインのプルダウン連動＋自動 AGC 選択・空き SDR 再スキャン）、リアルタイムログ、手動切替、安全な再起動 / シャットダウン。
 - **個人情報をリポジトリに含めない設計**:
   - リポジトリ内にはダミー値（`N0CALL-10` / `N0CALL-I` / `00000` / 東京駅座標）のみを含み、実設定はローカルの `/etc/sdr-station/config.env`（`chmod 640`）にのみ保存されます。未設定のままでは APRS-IS へ接続しない安全ガード付きです。
 
@@ -102,11 +102,13 @@ sdr-station/
 ├── config/
 │   ├── config.env.template        # 設定テンプレート（ダミー値のみ）
 │   ├── blacklist-rtlsdr.conf      # DVB-T ドライバ無効化設定
-│   └── sudoers-sdr-webui          # WebUI 用最小権限 sudoers テンプレート
+│   ├── sudoers-sdr-webui          # WebUI 用最小権限 sudoers テンプレート
+│   └── tmpfiles-sdr-station.conf  # SDR ゲインキャッシュ用 /run ディレクトリ定義
 ├── scripts/
 │   ├── run-aprs-igate.sh          # rtl_fm + direwolf 起動ラッパ
 │   ├── run-dprs-igate.sh          # rtl_fm + dsd-fme + dprs-uploader 起動ラッパ
 │   ├── dprs-uploader.py           # D-STAR Slow Data 再構成 & APRS-IS アップローダ
+│   ├── sdr-probe.py               # RTL-SDR チューナー種別・対応ゲイン自動取得ツール
 │   ├── sdr-switch.sh              # NTP同期待機・single/dual切替・Conflicts管理
 │   ├── sdr-webui.py               # 監視・受信局リスト・設定・電源操作 WebUI
 │   └── test-signal.sh             # RTL-SDR 受信・ノイズフロア測定ツール

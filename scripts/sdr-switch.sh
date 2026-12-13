@@ -8,12 +8,45 @@ if [[ -f "$CONFIG_FILE" ]]; then
 fi
 
 SDR_MODE="${SDR_MODE:-single}"
+SWITCH_SCHEDULE="${SWITCH_SCHEDULE:-15m}"
 USB_RELEASE_WAIT="${USB_RELEASE_WAIT:-3}"
 REQUIRE_TIME_SYNC="${REQUIRE_TIME_SYNC:-yes}"
 LOCK_FILE="/run/sdr-station-switch.lock"
 
 APRS_DROPIN="/etc/systemd/system/aprs-igate.service.d/conflicts.conf"
 DPRS_DROPIN="/etc/systemd/system/dprs-igate.service.d/conflicts.conf"
+CAPS_FILE="/run/sdr-station-caps/caps.json"
+
+probe_sdr_caps() {
+  if [[ -x /usr/local/bin/sdr-probe.py ]]; then
+    mkdir -p "$(dirname "$CAPS_FILE")"
+    /usr/local/bin/sdr-probe.py --output "$CAPS_FILE" || true
+    # WebUI 実行ユーザーからも再スキャン書き換えできるようグループ/所有権を維持
+    if [[ -f /etc/sdr-station/config.env ]]; then
+      local grp
+      grp="$(stat -c '%G' /etc/sdr-station/config.env 2>/dev/null || true)"
+      if [[ -n "$grp" && "$grp" != "root" ]]; then
+        chgrp -R "$grp" "$(dirname "$CAPS_FILE")" 2>/dev/null || true
+        chmod 775 "$(dirname "$CAPS_FILE")" 2>/dev/null || true
+        chmod 664 "$CAPS_FILE" 2>/dev/null || true
+      fi
+    fi
+  fi
+}
+
+caps_missing_gains() {
+  [[ ! -f "$CAPS_FILE" ]] && return 0
+  python3 - "$CAPS_FILE" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    devs = d.get("devices") or []
+    # デバイス0件またはゲイン未取得デバイスが残っていれば 0 (missing) を返す
+    sys.exit(0 if (not devs or any(not x.get("gains") for x in devs)) else 1)
+except Exception:
+    sys.exit(0)
+PY
+}
 
 is_time_synced() {
   local synced
@@ -53,15 +86,40 @@ sync_conflicts_dropin() {
 }
 
 current_slot_mode() {
+  local sched="${SWITCH_SCHEDULE:-15m}"
+  local hr=$((10#$(date +%H)))
   local min=$((10#$(date +%M)))
-  if (( (min >= 0 && min < 15) || (min >= 30 && min < 45) )); then
-    echo "aprs"
-  else
-    echo "dprs"
-  fi
+  case "$sched" in
+    aprs_only)
+      echo "aprs"
+      ;;
+    dprs_only)
+      echo "dprs"
+      ;;
+    30m)
+      if (( min < 30 )); then echo "aprs"; else echo "dprs"; fi
+      ;;
+    60m)
+      if (( hr % 2 == 0 )); then echo "aprs"; else echo "dprs"; fi
+      ;;
+    15m|*)
+      if (( (min >= 0 && min < 15) || (min >= 30 && min < 45) )); then
+        echo "aprs"
+      else
+        echo "dprs"
+      fi
+      ;;
+  esac
 }
 
 MODE="${1:-auto}"
+
+# 起動時モード: iGate 起動前に SDR チューナー・対応ゲイン一覧をキャッシュしておく
+# (初回未設定時でも WebUI ウィザードに正確なゲインプルダウンを表示できる)
+if [[ "$MODE" == "boot" ]]; then
+  echo "[sdr-switch] Probing connected RTL-SDR tuner/gain capabilities..."
+  probe_sdr_caps
+fi
 
 # 未設定 (N0CALL / 00000) のまま APRS-IS へ接続しないよう保護
 if is_unconfigured; then
@@ -105,6 +163,7 @@ if [[ "$MODE" == "apply" ]]; then
   if [[ "$SDR_MODE" == "dual" ]]; then
     systemctl stop aprs-igate.service dprs-igate.service 2>/dev/null || true
     sleep "$USB_RELEASE_WAIT"
+    probe_sdr_caps
     systemctl start aprs-igate.service
     sleep 1
     systemctl start dprs-igate.service
@@ -117,6 +176,7 @@ if [[ "$MODE" == "apply" ]]; then
     fi
     systemctl stop "$OTHER" "$TARGET" 2>/dev/null || true
     sleep "$USB_RELEASE_WAIT"
+    probe_sdr_caps
     systemctl start "$TARGET"
   fi
   exit 0
@@ -178,6 +238,10 @@ if systemctl is-active --quiet "$OTHER" || systemctl is-activating --quiet "$OTH
   systemctl stop "$OTHER"
   echo "[sdr-switch] Waiting ${USB_RELEASE_WAIT}s for RTL-SDR USB release..."
   sleep "$USB_RELEASE_WAIT"
+  # キャッシュ未取得デバイスがあれば USB 解放直後のこのタイミングで補完プローブ
+  if caps_missing_gains; then
+    probe_sdr_caps
+  fi
 fi
 
 if systemctl is-active --quiet "$TARGET"; then

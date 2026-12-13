@@ -1,0 +1,9 @@
+[Unit]
+Description=Switch between APRS and D-PRS iGate services on 15-minute schedule
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sdr-switch.sh auto
+StandardOutput=journal
+StandardError=journal

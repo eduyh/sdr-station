@@ -1,0 +1,24 @@
+[Unit]
+Description=APRS Rx-only iGate (rtl_fm + direwolf)
+After=network-online.target
+Wants=network-online.target
+# Note: single モード時の Conflicts=dprs-igate.service は aprs-igate.service.d/conflicts.conf で管理
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+EnvironmentFile=/etc/sdr-station/config.env
+RuntimeDirectory=sdr-station
+ExecStart=/usr/local/bin/run-aprs-igate.sh
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=5
+SuccessExitStatus=143 SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

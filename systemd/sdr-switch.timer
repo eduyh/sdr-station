@@ -1,0 +1,10 @@
+[Unit]
+Description=15-minute timer to switch between APRS (00,30) and D-PRS (15,45)
+
+[Timer]
+OnCalendar=*:00,15,30,45:00
+AccuracySec=1s
+Unit=sdr-switch.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Wait for NTP time sync and start appropriate SDR iGate service on boot
+After=network-online.target systemd-timesyncd.service
+Wants=network-online.target systemd-timesyncd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sdr-switch.sh boot
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

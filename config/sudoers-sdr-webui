@@ -1,0 +1,9 @@
+# Allow @SDR_USER@ (sdr-webui.service) to run only SDR station management commands without password
+@SDR_USER@ ALL=(root) NOPASSWD: /usr/local/bin/sdr-switch.sh aprs
+@SDR_USER@ ALL=(root) NOPASSWD: /usr/local/bin/sdr-switch.sh dprs
+@SDR_USER@ ALL=(root) NOPASSWD: /usr/local/bin/sdr-switch.sh auto
+@SDR_USER@ ALL=(root) NOPASSWD: /usr/local/bin/sdr-switch.sh apply
+@SDR_USER@ ALL=(root) NOPASSWD: /usr/bin/install -m 640 -o root -g @SDR_GROUP@ /tmp/sdr-config-*.env /etc/sdr-station/config.env
+@SDR_USER@ ALL=(root) NOPASSWD: /usr/bin/cp -a /etc/sdr-station/config.env /etc/sdr-station/config.env.bak
+@SDR_USER@ ALL=(root) NOPASSWD: /sbin/reboot
+@SDR_USER@ ALL=(root) NOPASSWD: /sbin/shutdown -h now

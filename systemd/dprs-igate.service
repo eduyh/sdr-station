@@ -1,0 +1,24 @@
+[Unit]
+Description=D-PRS Rx-only iGate (rtl_fm + dsd-fme + dprs-uploader)
+After=network-online.target
+Wants=network-online.target
+# Note: single モード時の Conflicts=aprs-igate.service は dprs-igate.service.d/conflicts.conf で管理
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+EnvironmentFile=/etc/sdr-station/config.env
+RuntimeDirectory=sdr-station
+ExecStart=/usr/local/bin/run-dprs-igate.sh
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=5
+SuccessExitStatus=143 SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

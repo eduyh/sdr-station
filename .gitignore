@@ -1,0 +1,19 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local/real station configuration & secrets (never commit!)
+.env
+*.env
+config.env*
+!config/config.env.template
+*.bak
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
